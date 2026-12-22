@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import http from "node:http";
-import { createRequire } from "node:module";
 import express from "express";
 import cors from "cors";
 import { z } from "zod";
@@ -29,21 +28,11 @@ import {
   RelayerIdempotencyStore,
   RelayerValidationError,
   assertFeeWithinPolicy,
+  parseRelayerXdr,
   validateRelayerOperation,
 } from "./relayer-security.js";
 import { pollTransactionWithVerification } from "./resilience.js";
-
-const requireFromX402Stellar = createRequire(
-  new URL("../node_modules/@x402/stellar/package.json", import.meta.url)
-);
-const sdk17 = requireFromX402Stellar("@stellar/stellar-sdk") as {
-  BASE_FEE: typeof BASE_FEE;
-  Keypair: typeof Keypair;
-  Operation: typeof Operation;
-  TransactionBuilder: typeof TransactionBuilder;
-  rpc: typeof stellarRpc;
-  xdr: typeof stellarXdr;
-};
+import { sdk17 } from "./stellar-sdk-v17.js";
 
 const facilitatorPayloadSchema = z.object({
   paymentPayload: z.record(z.unknown()),
@@ -395,15 +384,29 @@ export async function createBackendServer(
     }
 
     try {
-      sdk17.xdr.HostFunction.fromXDR(parsed.data.func, "base64");
-      for (const b64 of parsed.data.auth) {
-        sdk17.xdr.SorobanAuthorizationEntry.fromXDR(b64, "base64");
-      }
-    } catch {
+      parseRelayerXdr(parsed.data.func, parsed.data.auth);
+    } catch (err) {
+      const diag =
+        err instanceof RelayerValidationError ? err.diagnostics : undefined;
+      logStructured({
+        requestId: reqId,
+        operation: "relayer_xdr_parse",
+        network: config.network,
+        durationMs: Date.now() - start,
+        status: "rejected",
+        failureCategory: "local_validation",
+        detail: diag
+          ? `decoder=${diag.decoderSdk} field=${diag.field} len=${diag.inputLength} err=${diag.errorCategory}`
+          : "INVALID_XDR",
+      });
       res.status(400).json({
         success: false,
-        error: "Malformed Soroban XDR in relayer payload",
+        error:
+          err instanceof Error
+            ? err.message
+            : "Malformed Soroban XDR in relayer payload",
         errorCode: "INVALID_XDR",
+        diagnostics: diag,
       });
       return;
     }

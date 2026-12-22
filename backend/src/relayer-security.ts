@@ -1,11 +1,6 @@
 import crypto from "node:crypto";
-import { createRequire } from "node:module";
 import type { BackendConfig, OperationFeeCategory } from "./config.js";
-
-const requireFromX402Stellar = createRequire(
-  new URL("../node_modules/@x402/stellar/package.json", import.meta.url)
-);
-const sdk17 = requireFromX402Stellar("@stellar/stellar-sdk") as typeof import("@stellar/stellar-sdk");
+import { sdk17, sdk17Pkg } from "./stellar-sdk-v17.js";
 
 export const ALLOWED_ADMIN_FUNCTIONS = new Set([
   "add_context_rule",
@@ -27,15 +22,78 @@ export interface ValidatedRelayerRequest {
   expirationLedger: number;
 }
 
+export interface XdrDiagnostics {
+  decoderSdk: string;
+  field: "func" | `auth[${number}]`;
+  inputLength: number;
+  errorCategory: string;
+}
+
 export class RelayerValidationError extends Error {
   readonly code: string;
   readonly statusCode: number;
-  constructor(message: string, code: string, statusCode = 400) {
+  readonly diagnostics?: XdrDiagnostics;
+  constructor(
+    message: string,
+    code: string,
+    statusCode = 400,
+    diagnostics?: XdrDiagnostics
+  ) {
     super(message);
     this.name = "RelayerValidationError";
     this.code = code;
     this.statusCode = statusCode;
+    this.diagnostics = diagnostics;
   }
+}
+
+export function parseRelayerXdr(
+  funcB64: string,
+  authB64List: string[]
+): { hostFunction: unknown; authEntries: unknown[]; decoderSdk: string } {
+  const decoderSdk = `${sdk17Pkg.name}@${sdk17Pkg.version}`;
+  let hostFunction: unknown;
+  try {
+    hostFunction = sdk17.xdr.HostFunction.fromXDR(funcB64, "base64");
+  } catch (err) {
+    const errorCategory =
+      err instanceof Error && err.name ? err.name : "XdrParseError";
+    throw new RelayerValidationError(
+      "Malformed Soroban XDR in relayer payload (func)",
+      "INVALID_XDR",
+      400,
+      {
+        decoderSdk,
+        field: "func",
+        inputLength: funcB64.length,
+        errorCategory,
+      }
+    );
+  }
+
+  const authEntries: unknown[] = [];
+  for (let i = 0; i < authB64List.length; i++) {
+    const b64 = authB64List[i];
+    try {
+      authEntries.push(sdk17.xdr.SorobanAuthorizationEntry.fromXDR(b64, "base64"));
+    } catch (err) {
+      const errorCategory =
+        err instanceof Error && err.name ? err.name : "XdrParseError";
+      throw new RelayerValidationError(
+        `Malformed Soroban XDR in relayer payload (auth[${i}])`,
+        "INVALID_XDR",
+        400,
+        {
+          decoderSdk,
+          field: `auth[${i}]`,
+          inputLength: b64.length,
+          errorCategory,
+        }
+      );
+    }
+  }
+
+  return { hostFunction, authEntries, decoderSdk };
 }
 
 export function computeOperationDigest(
@@ -93,21 +151,7 @@ export function validateRelayerOperation(
   config: BackendConfig,
   currentLedger: number
 ): ValidatedRelayerRequest {
-  let hostFunction: unknown;
-  let authEntries: unknown[];
-
-  try {
-    hostFunction = sdk17.xdr.HostFunction.fromXDR(funcB64, "base64");
-    authEntries = authB64List.map((b64) =>
-      sdk17.xdr.SorobanAuthorizationEntry.fromXDR(b64, "base64")
-    );
-  } catch {
-    throw new RelayerValidationError(
-      "Malformed Soroban XDR in relayer payload",
-      "INVALID_XDR",
-      400
-    );
-  }
+  const { hostFunction, authEntries } = parseRelayerXdr(funcB64, authB64List);
 
   if (authEntries.length === 0) {
     throw new RelayerValidationError(

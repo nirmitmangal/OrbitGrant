@@ -3,11 +3,13 @@ import { createRequire } from "node:module";
 import { loadBackendConfig, TESTNET_DEFAULTS, type BackendConfig } from "../src/config.js";
 import {
   validateRelayerOperation,
+  parseRelayerXdr,
   assertFeeWithinPolicy,
   RelayerValidationError,
   RelayerIdempotencyStore,
   computeOperationDigest,
 } from "../src/relayer-security.js";
+import { sdk17Pkg } from "../src/stellar-sdk-v17.js";
 import { LayeredRateLimiter } from "../src/rate-limiter.js";
 import { createBackendServer, type BackendServerHandle } from "../src/server.js";
 import {
@@ -806,5 +808,41 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     expect(order[1]).toMatch(/^fund:/);
     expect(order[2]).toMatch(/^trust:/);
     expect(order[3]).toBe("startServer");
+  });
+
+  it("Resolves nested @stellar/stellar-sdk@17.5.0 and reports field-level XDR diagnostics", () => {
+    expect(sdk17Pkg.name).toBe("@stellar/stellar-sdk");
+    expect(sdk17Pkg.version).toBe("17.5.0");
+
+    const funcB64 = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
+    const authB64 = buildAuthEntryB64({
+      authAddress: TEST_WALLET,
+      targetContract: TEST_WALLET,
+      fnName: "add_context_rule",
+      expirationLedger: 1500,
+    });
+
+    const parsed = parseRelayerXdr(funcB64, [authB64]);
+    expect(parsed.decoderSdk).toBe("@stellar/stellar-sdk@17.5.0");
+    expect(parsed.authEntries).toHaveLength(1);
+
+    try {
+      parseRelayerXdr("bad-func", [authB64]);
+      expect.fail("Expected func parse failure");
+    } catch (err) {
+      expect(err).toBeInstanceOf(RelayerValidationError);
+      expect((err as RelayerValidationError).diagnostics?.field).toBe("func");
+      expect((err as RelayerValidationError).diagnostics?.decoderSdk).toBe(
+        "@stellar/stellar-sdk@17.5.0"
+      );
+    }
+
+    try {
+      parseRelayerXdr(funcB64, ["bad-auth"]);
+      expect.fail("Expected auth[0] parse failure");
+    } catch (err) {
+      expect(err).toBeInstanceOf(RelayerValidationError);
+      expect((err as RelayerValidationError).diagnostics?.field).toBe("auth[0]");
+    }
   });
 });
