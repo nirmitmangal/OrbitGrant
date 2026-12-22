@@ -91,13 +91,20 @@ export async function createBackendServer(
     res.setHeader("Cache-Control", "no-store");
     next();
   });
+  const configuredOrigins = config.allowedOrigin
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter((o) => o.length > 0 && o !== "*");
+  const allowedOrigins = Array.from(
+    new Set([
+      ...configuredOrigins,
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ])
+  );
   app.use(
     cors({
-      origin: [
-        config.allowedOrigin,
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-      ],
+      origin: allowedOrigins,
       methods: ["GET", "POST", "OPTIONS"],
       exposedHeaders: [
         "PAYMENT-REQUIRED",
