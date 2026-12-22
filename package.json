@@ -1,0 +1,12 @@
+{
+  "name": "orbitgrant",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OrbitGrant — Delegated Agent Custody for x402 on Stellar Testnet",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix web install",
+    "dev": "node scripts/dev.mjs",
+    "build": "npm --prefix backend run build && npm --prefix web run build",
+    "test": "npm --prefix backend test && npm --prefix web run typecheck && npm --prefix web run lint"
+  }
+}

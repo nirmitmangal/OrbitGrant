@@ -1,0 +1,43 @@
+export type FailureCategory =
+  | "local_validation"
+  | "authorization"
+  | "facilitator"
+  | "rpc"
+  | "rate_limit"
+  | "replay"
+  | "success";
+
+export interface StructuredLogEvent {
+  requestId: string;
+  operation: string;
+  operationCategory?: string;
+  simulatedFeeStroops?: number;
+  feeCeilingStroops?: number;
+  network: string;
+  wallet?: string;
+  txHash?: string;
+  durationMs: number;
+  status: "ok" | "rejected" | "error";
+  failureCategory: FailureCategory;
+  detail?: string;
+}
+
+const STELLAR_SECRET_RE = /\bS[A-Z2-7]{55}\b/g;
+
+export function redactSecrets(input: string): string {
+  return input.replace(STELLAR_SECRET_RE, "[REDACTED_STELLAR_SECRET]");
+}
+
+export function truncateWalletId(address?: string | null): string | undefined {
+  if (!address || address.length < 12) return address ?? undefined;
+  return `${address.slice(0, 4)}...${address.slice(-4)}`;
+}
+
+export function logStructured(event: StructuredLogEvent): void {
+  const safeEvent: StructuredLogEvent = {
+    ...event,
+    wallet: truncateWalletId(event.wallet),
+    detail: event.detail ? redactSecrets(event.detail).slice(0, 240) : undefined,
+  };
+  console.log(JSON.stringify(safeEvent));
+}
