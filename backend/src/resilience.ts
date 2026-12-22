@@ -104,16 +104,17 @@ export async function safeFundTestnetAccount(
  * Polls Soroban RPC for transaction finality with explicit ambiguous-timeout error
  * (never converts an unknown timeout into fake success).
  */
-export async function pollTransactionWithVerification(
-  getTransaction: (hash: string) => Promise<{ status: string }>,
+export async function pollTransactionWithVerification<T extends { status: string }>(
+  getTransaction: (hash: string) => Promise<T>,
   hash: string,
   maxAttempts = 20,
   intervalMs = 1000
-): Promise<{ status: "SUCCESS" | "FAILED" }> {
+): Promise<T & { status: "SUCCESS" | "FAILED" }> {
   for (let i = 0; i < maxAttempts; i++) {
     const res = await getTransaction(hash);
-    if (res.status === "SUCCESS") return { status: "SUCCESS" };
-    if (res.status === "FAILED") return { status: "FAILED" };
+    if (res.status === "SUCCESS" || res.status === "FAILED") {
+      return res as T & { status: "SUCCESS" | "FAILED" };
+    }
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(

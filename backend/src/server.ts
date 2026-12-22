@@ -28,7 +28,9 @@ import {
   RelayerIdempotencyStore,
   RelayerValidationError,
   assertFeeWithinPolicy,
+  extractPreparedFeeDiagnostics,
   parseRelayerXdr,
+  resolveFinalChargedFeeStroops,
   validateRelayerOperation,
 } from "./relayer-security.js";
 import { pollTransactionWithVerification } from "./resilience.js";
@@ -53,11 +55,20 @@ export interface BackendServerHandle {
   close: () => Promise<void>;
 }
 
+export interface RelayerRpcClient {
+  getLatestLedger(): Promise<{ sequence: number }>;
+  getAccount(address: string): Promise<unknown>;
+  prepareTransaction(tx: unknown): Promise<unknown>;
+  sendTransaction(tx: unknown): Promise<{ status: string; hash: string }>;
+  getTransaction(hash: string): Promise<{ status: string; [key: string]: unknown }>;
+}
+
 export async function createBackendServer(
   config: BackendConfig,
   options: {
     rateLimiter?: LayeredRateLimiter;
     idempotency?: RelayerIdempotencyStore;
+    rpcServer?: RelayerRpcClient;
     port?: number;
   } = {}
 ): Promise<BackendServerHandle> {
@@ -136,7 +147,9 @@ export async function createBackendServer(
 
   app.get("/api/ready", async (_req, res) => {
     try {
-      const rpcServer = new sdk17.rpc.Server(config.rpcUrl);
+      const rpcServer: RelayerRpcClient =
+      options.rpcServer ??
+      (new sdk17.rpc.Server(config.rpcUrl) as unknown as RelayerRpcClient);
       const latest = await Promise.race([
         rpcServer.getLatestLedger(),
         new Promise<never>((_, reject) =>
@@ -411,7 +424,9 @@ export async function createBackendServer(
       return;
     }
 
-    const rpcServer = new sdk17.rpc.Server(config.rpcUrl);
+    const rpcServer: RelayerRpcClient =
+      options.rpcServer ??
+      (new sdk17.rpc.Server(config.rpcUrl) as unknown as RelayerRpcClient);
     let validated;
     try {
       const latest = await rpcServer.getLatestLedger();
@@ -536,7 +551,7 @@ export async function createBackendServer(
         sdk17.xdr.SorobanAuthorizationEntry.fromXDR(entryB64, "base64")
       );
 
-      const built = new sdk17.TransactionBuilder(account, {
+      const built = new sdk17.TransactionBuilder(account as never, {
         fee: sdk17.BASE_FEE,
         networkPassphrase: config.networkPassphrase,
       })
@@ -550,8 +565,29 @@ export async function createBackendServer(
         .build();
 
       // Simulate & prepare BEFORE signing with sponsorKp
-      const prepared = await rpcServer.prepareTransaction(built);
+      const prepared = (await rpcServer.prepareTransaction(built)) as {
+        fee: string | number;
+        sign: (kp: unknown) => void;
+        toXDR?: () => string;
+        toEnvelope?: () => unknown;
+      };
       const txFee = Number(prepared.fee);
+      const feeCeiling = config.operationFeeCeilings[validated.feeCategory];
+      const feeDiagnostics = extractPreparedFeeDiagnostics(prepared, feeCeiling);
+      logStructured({
+        requestId: reqId,
+        operation: `${validated.functionName}_prepared`,
+        operationCategory: validated.feeCategory,
+        simulatedFeeStroops: txFee,
+        feeCeilingStroops: feeCeiling,
+        feeDiagnostics,
+        network: config.network,
+        wallet: validated.walletAddress,
+        durationMs: Date.now() - start,
+        status: txFee > feeCeiling ? "rejected" : "ok",
+        failureCategory: txFee > feeCeiling ? "local_validation" : "success",
+      });
+
       // Enforce server-derived operation-specific fee ceiling (frontend cannot elevate category).
       let opFeeCeiling: number;
       try {
@@ -568,7 +604,8 @@ export async function createBackendServer(
           operation: validated.functionName,
           operationCategory: validated.feeCategory,
           simulatedFeeStroops: txFee,
-          feeCeilingStroops: config.operationFeeCeilings[validated.feeCategory],
+          feeCeilingStroops: feeCeiling,
+          feeDiagnostics,
           network: config.network,
           wallet: validated.walletAddress,
           durationMs: Date.now() - start,
@@ -602,6 +639,7 @@ export async function createBackendServer(
         return;
       }
 
+      // Conservatively default to the declared prepared fee until finality is inspected.
       chargedFee = BigInt(txFee);
       const polled = await pollTransactionWithVerification(
         (h) => rpcServer.getTransaction(h),
@@ -610,12 +648,35 @@ export async function createBackendServer(
         1000
       );
 
+      const feeResolution = resolveFinalChargedFeeStroops(
+        polled,
+        BigInt(txFee)
+      );
+      chargedFee = feeResolution.chargedFeeStroops;
+
       if (polled.status !== "SUCCESS") {
         idempotency.markFailed(
           validated.operationDigest,
           "ONCHAIN_FAILED",
           validated.authNonceKey
         );
+        logStructured({
+          requestId: reqId,
+          operation: validated.functionName,
+          operationCategory: validated.feeCategory,
+          simulatedFeeStroops: txFee,
+          reservedFeeStroops: acq.reservedStroops.toString(),
+          actualChargedFeeStroops: chargedFee.toString(),
+          feeAccountingSource: feeResolution.source,
+          feeCeilingStroops: opFeeCeiling,
+          network: config.network,
+          wallet: validated.walletAddress,
+          txHash: sendResp.hash,
+          durationMs: Date.now() - start,
+          status: "error",
+          failureCategory: "rpc",
+          detail: `onchain_status=${polled.status}`,
+        });
         res.status(502).json({
           success: false,
           error: `Relayer transaction failed: ${polled.status}`,
@@ -630,6 +691,9 @@ export async function createBackendServer(
         operation: validated.functionName,
         operationCategory: validated.feeCategory,
         simulatedFeeStroops: txFee,
+        reservedFeeStroops: acq.reservedStroops.toString(),
+        actualChargedFeeStroops: chargedFee.toString(),
+        feeAccountingSource: feeResolution.source,
         feeCeilingStroops: opFeeCeiling,
         network: config.network,
         wallet: validated.walletAddress,

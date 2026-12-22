@@ -51,14 +51,14 @@ export const TESTNET_DEFAULTS = {
   // - X402_PAYMENT: 5,000,000 (0.50 XLM; strict ceiling for normal ~3.88M-3.93M stroops Smart Account transfers)
   // - CREATE_WALLET: 250,000,000 (25.00 XLM; measured CreateContractV2 ~36.53M-171.84M stroops on Testnet)
   // - OWNER_ADMIN_OPERATION: 15,000,000 (1.50 XLM; remove_context_rule / add_signer / remove_signer)
-  // - ADD_CONTEXT_RULE: 320,000,000 (32.00 XLM; measured Testnet TTL/state restore up to ~293.33M stroops)
+  // - ADD_CONTEXT_RULE: 900,000,000 (90.00 XLM; bounded ceiling covering ~760.50M stroops observed add_context_rule + SpendingLimitPolicy + WebAuthn __check_auth simulation)
   defaultMaxTransactionFeeStroops: 5_000_000,
   hardMaxTransactionFeeCapStroops: 10_000_000,
   operationFeeCeilings: {
     X402_PAYMENT: 5_000_000,
     CREATE_WALLET: 250_000_000,
     OWNER_ADMIN_OPERATION: 15_000_000,
-    ADD_CONTEXT_RULE: 320_000_000,
+    ADD_CONTEXT_RULE: 900_000_000,
   } satisfies OperationFeePolicy,
 } as const;
 

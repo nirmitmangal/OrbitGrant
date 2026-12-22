@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { BackendConfig, OperationFeeCategory } from "./config.js";
+import type { PreparedFeeDiagnostics } from "./logger.js";
 import { sdk17, sdk17Pkg } from "./stellar-sdk-v17.js";
 
 export const ALLOWED_ADMIN_FUNCTIONS = new Set([
@@ -379,6 +380,77 @@ export interface IdempotencyRecord {
   createdAt: number;
 }
 
+export function extractPreparedFeeDiagnostics(
+  preparedTx: unknown,
+  feeCeilingStroops: number
+): PreparedFeeDiagnostics {
+  const txObj = preparedTx as {
+    fee?: string | number;
+    toXDR?: () => string;
+    toEnvelope?: () => unknown;
+  };
+  const totalFeeStroops = Number(txObj?.fee ?? 0);
+
+  let envelopeBytes: number | null = null;
+  let resourceFeeStroops: number | null = null;
+  let inclusionFeeStroops: number | null = null;
+  let cpuInstructions: number | null = null;
+  let readBytes: number | null = null;
+  let writeBytes: number | null = null;
+  let readOnlyEntries: number | null = null;
+  let readWriteEntries: number | null = null;
+
+  try {
+    if (typeof txObj?.toXDR === "function") {
+      envelopeBytes = Buffer.from(txObj.toXDR(), "base64").length;
+    }
+    const env =
+      typeof txObj?.toEnvelope === "function" ? txObj.toEnvelope() : null;
+    const v1 = xdrProp(env, "v1");
+    const tx = xdrProp(v1, "tx");
+    const ext = xdrProp(tx, "ext");
+    const sorobanData = xdrProp(ext, "sorobanData");
+    if (sorobanData) {
+      const rawResFee = xdrProp(sorobanData, "resourceFee");
+      if (rawResFee !== undefined && rawResFee !== null) {
+        resourceFeeStroops = Number(String(rawResFee));
+        inclusionFeeStroops = totalFeeStroops - resourceFeeStroops;
+      }
+      const resources = xdrProp(sorobanData, "resources");
+      if (resources) {
+        const insns = xdrProp<number>(resources, "instructions");
+        const rb =
+          xdrProp<number>(resources, "diskReadBytes") ??
+          xdrProp<number>(resources, "readBytes");
+        const wb = xdrProp<number>(resources, "writeBytes");
+        const footprint = xdrProp(resources, "footprint");
+        const ro = xdrProp<unknown[]>(footprint, "readOnly");
+        const rw = xdrProp<unknown[]>(footprint, "readWrite");
+        cpuInstructions = insns !== undefined ? Number(insns) : null;
+        readBytes = rb !== undefined ? Number(rb) : null;
+        writeBytes = wb !== undefined ? Number(wb) : null;
+        readOnlyEntries = Array.isArray(ro) ? ro.length : null;
+        readWriteEntries = Array.isArray(rw) ? rw.length : null;
+      }
+    }
+  } catch {
+    // Keep partial diagnostics safely if envelope shape differs
+  }
+
+  return {
+    totalFeeStroops,
+    resourceFeeStroops,
+    inclusionFeeStroops,
+    feeCeilingStroops,
+    cpuInstructions,
+    readBytes,
+    writeBytes,
+    readOnlyEntries,
+    readWriteEntries,
+    envelopeBytes,
+  };
+}
+
 export function assertFeeWithinPolicy(
   txFee: number,
   feeCategory: OperationFeeCategory,
@@ -458,4 +530,40 @@ export class RelayerIdempotencyStore {
       this.seenNonces.delete(nonceKey);
     }
   }
+}
+
+export interface FinalChargedFeeResolution {
+  chargedFeeStroops: bigint;
+  source: "inspect_charged_fees" | "fallback_prepared_fee";
+}
+
+/**
+ * Resolves the actual net fee charged on-chain for a landed Soroban transaction
+ * (SUCCESS or FAILED) via SDK 17's `rpc.inspectChargedFees`.
+ * Falls back conservatively to `fallbackPreparedFeeStroops` when finality details
+ * are unavailable or malformed so uncertain transactions are never treated as free.
+ */
+export function resolveFinalChargedFeeStroops(
+  finalizedTx: unknown,
+  fallbackPreparedFeeStroops: bigint
+): FinalChargedFeeResolution {
+  try {
+    const rpc17 = sdk17.rpc as unknown as {
+      inspectChargedFees: (tx: unknown) => { charged?: { total?: string } };
+    };
+    const inspected = rpc17.inspectChargedFees(finalizedTx);
+    const totalRaw = inspected?.charged?.total;
+    if (typeof totalRaw === "string" && /^\d+$/.test(totalRaw)) {
+      return {
+        chargedFeeStroops: BigInt(totalRaw),
+        source: "inspect_charged_fees",
+      };
+    }
+  } catch {
+    // Fail closed: fall back to the conservative declared prepared fee
+  }
+  return {
+    chargedFeeStroops: fallbackPreparedFeeStroops,
+    source: "fallback_prepared_fee",
+  };
 }

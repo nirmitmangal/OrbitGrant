@@ -7,12 +7,29 @@ export type FailureCategory =
   | "replay"
   | "success";
 
+export interface PreparedFeeDiagnostics {
+  totalFeeStroops: number;
+  resourceFeeStroops: number | null;
+  inclusionFeeStroops: number | null;
+  feeCeilingStroops: number;
+  cpuInstructions: number | null;
+  readBytes: number | null;
+  writeBytes: number | null;
+  readOnlyEntries: number | null;
+  readWriteEntries: number | null;
+  envelopeBytes: number | null;
+}
+
 export interface StructuredLogEvent {
   requestId: string;
   operation: string;
   operationCategory?: string;
   simulatedFeeStroops?: number;
+  reservedFeeStroops?: string;
+  actualChargedFeeStroops?: string;
+  feeAccountingSource?: string;
   feeCeilingStroops?: number;
+  feeDiagnostics?: PreparedFeeDiagnostics;
   network: string;
   wallet?: string;
   txHash?: string;

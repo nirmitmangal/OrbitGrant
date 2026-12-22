@@ -4,6 +4,8 @@ import { loadBackendConfig, TESTNET_DEFAULTS, type BackendConfig } from "../src/
 import {
   validateRelayerOperation,
   parseRelayerXdr,
+  extractPreparedFeeDiagnostics,
+  resolveFinalChargedFeeStroops,
   assertFeeWithinPolicy,
   RelayerValidationError,
   RelayerIdempotencyStore,
@@ -665,7 +667,13 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     expect(cfg.operationFeeCeilings.X402_PAYMENT).toBe(5_000_000);
     expect(cfg.operationFeeCeilings.CREATE_WALLET).toBe(250_000_000);
     expect(cfg.operationFeeCeilings.OWNER_ADMIN_OPERATION).toBe(15_000_000);
-    expect(cfg.operationFeeCeilings.ADD_CONTEXT_RULE).toBe(320_000_000);
+    expect(cfg.operationFeeCeilings.ADD_CONTEXT_RULE).toBe(900_000_000);
+
+    // 760,501,830 stroops accepted by ADD_CONTEXT_RULE (900M), >900M rejected
+    expect(assertFeeWithinPolicy(760_501_830, "ADD_CONTEXT_RULE", cfg)).toBe(900_000_000);
+    expect(() => assertFeeWithinPolicy(900_000_001, "ADD_CONTEXT_RULE", cfg)).toThrow(
+      /exceeds ADD_CONTEXT_RULE ceiling/
+    );
 
     // 171,835,104 stroops accepted by CREATE_WALLET (250M), >250M rejected
     expect(assertFeeWithinPolicy(171_835_104, "CREATE_WALLET", cfg)).toBe(250_000_000);
@@ -843,6 +851,283 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(RelayerValidationError);
       expect((err as RelayerValidationError).diagnostics?.field).toBe("auth[0]");
+    }
+  });
+
+  it("Extracts sanitized Soroban fee diagnostics from prepared transaction without exposing XDR", () => {
+    const account = new sdk17.Account(RANDOM_G, "100");
+    const sorobanData = new sdk17.xdr.SorobanTransactionData({
+      ext: sdk17.xdr.SorobanTransactionDataExt.fromXDR("AAAAAA==", "base64"),
+      resources: new sdk17.xdr.SorobanResources({
+        footprint: new sdk17.xdr.LedgerFootprint({
+          readOnly: [
+            sdk17.xdr.LedgerKey.contractCode(
+              new sdk17.xdr.LedgerKeyContractCode({ hash: Buffer.alloc(32, 1) })
+            ),
+          ],
+          readWrite: [
+            sdk17.xdr.LedgerKey.contractCode(
+              new sdk17.xdr.LedgerKeyContractCode({ hash: Buffer.alloc(32, 2) })
+            ),
+          ],
+        }),
+        instructions: 7_582_704,
+        diskReadBytes: 128,
+        writeBytes: 1708,
+      }),
+      resourceFee: sdk17.xdr.Int64.fromString("760501730"),
+    });
+
+    const tx = new sdk17.TransactionBuilder(account, {
+      fee: "100",
+      networkPassphrase: TESTNET_DEFAULTS.networkPassphrase,
+    })
+      .addOperation(
+        sdk17.Operation.invokeHostFunction({
+          func: sdk17.xdr.HostFunction.fromXDR(
+            buildInvokeFuncB64(TEST_WALLET, "add_context_rule"),
+            "base64"
+          ),
+          auth: [],
+        })
+      )
+      .setSorobanData(sorobanData)
+      .setTimeout(30)
+      .build();
+
+    const diag = extractPreparedFeeDiagnostics(tx, 900_000_000);
+    expect(diag.totalFeeStroops).toBe(760_501_830);
+    expect(diag.resourceFeeStroops).toBe(760_501_730);
+    expect(diag.inclusionFeeStroops).toBe(100);
+    expect(diag.feeCeilingStroops).toBe(900_000_000);
+    expect(diag.cpuInstructions).toBe(7_582_704);
+    expect(diag.readBytes).toBe(128);
+    expect(diag.writeBytes).toBe(1708);
+    expect(diag.readOnlyEntries).toBe(1);
+    expect(diag.readWriteEntries).toBe(1);
+    expect(diag.envelopeBytes).toBeGreaterThan(0);
+    expect(JSON.stringify(diag)).not.toContain("AAAA");
+  });
+
+  it("Two 900M ADD_CONTEXT_RULE reservations fit within 2B budget, third is rejected, and concurrency cannot bypass", async () => {
+    const limiter = new LayeredRateLimiter({
+      maxConcurrent: 10,
+      maxPerClient: 20,
+      maxPerOperation: { admin_op: 20 },
+      maxGlobalSponsorStroops: 2_000_000_000n,
+    });
+
+    const results = await Promise.all(
+      ["c1", "c2", "c3"].map((clientId) =>
+        Promise.resolve(
+          limiter.checkAndAcquire({
+            clientId,
+            operation: "admin_op",
+            estimatedFeeStroops: 900_000_000n,
+          })
+        )
+      )
+    );
+
+    const allowed = results.filter((r) => r.allowed);
+    const rejected = results.filter((r) => !r.allowed);
+    expect(allowed).toHaveLength(2);
+    expect(rejected).toHaveLength(1);
+    if (!rejected[0].allowed) {
+      expect(rejected[0].reason).toBe("global_sponsor_budget_exhausted");
+    }
+    expect(limiter.getStats().globalReservedStroops).toBe(1_800_000_000n);
+  });
+
+  it("Reconciles actual charged fee for SUCCESS, FAILED, and ambiguous finality while releasing reservation once", async () => {
+    const sponsorKp = sdk17.Keypair.random();
+    const buildPreparedTx = (totalFee: string) => {
+      const account = new sdk17.Account(sponsorKp.publicKey(), "100");
+      const sorobanData = new sdk17.xdr.SorobanTransactionData({
+        ext: sdk17.xdr.SorobanTransactionDataExt.fromXDR("AAAAAA==", "base64"),
+        resources: new sdk17.xdr.SorobanResources({
+          footprint: new sdk17.xdr.LedgerFootprint({ readOnly: [], readWrite: [] }),
+          instructions: 1000,
+          diskReadBytes: 0,
+          writeBytes: 0,
+        }),
+        resourceFee: sdk17.xdr.Int64.fromString(String(BigInt(totalFee) - 100n)),
+      });
+      return new sdk17.TransactionBuilder(account, {
+        fee: "100",
+        networkPassphrase: TESTNET_DEFAULTS.networkPassphrase,
+      })
+        .addOperation(
+          sdk17.Operation.invokeHostFunction({
+            func: sdk17.xdr.HostFunction.fromXDR(
+              buildInvokeFuncB64(TEST_WALLET, "add_context_rule"),
+              "base64"
+            ),
+            auth: [],
+          })
+        )
+        .setSorobanData(sorobanData)
+        .setTimeout(30)
+        .build();
+    };
+
+    // Direct unit check on resolveFinalChargedFeeStroops fallback
+    const fallbackRes = resolveFinalChargedFeeStroops(
+      { status: "SUCCESS" }, // missing envelopeXdr/resultXdr/resultMetaXdr
+      760_501_830n
+    );
+    expect(fallbackRes).toEqual({
+      chargedFeeStroops: 760_501_830n,
+      source: "fallback_prepared_fee",
+    });
+
+    const prepared = buildPreparedTx("760501830");
+
+    // 1) SUCCESS: declared 760,501,830 -> actual charged 255,071,763
+    {
+      const limiter = new LayeredRateLimiter();
+      let releaseCount = 0;
+      const origRelease = limiter.release.bind(limiter);
+      limiter.release = (actual = 0n, reserved = 0n) => {
+        releaseCount += 1;
+        origRelease(actual, reserved);
+      };
+
+      const srv = await createBackendServer({ ...makeTestConfig(), facilitatorSecretKey: sponsorKp.secret() }, {
+        port: 0,
+        rateLimiter: limiter,
+        rpcServer: {
+          getLatestLedger: async () => ({ sequence: 1200 }),
+          getAccount: async () => new sdk17.Account(sponsorKp.publicKey(), "100"),
+          prepareTransaction: async () => prepared,
+          sendTransaction: async () => ({ status: "PENDING", hash: "hash-success-1" }),
+          getTransaction: async () => ({
+            status: "SUCCESS",
+            envelopeXdr: prepared.toEnvelope(),
+            resultXdr: { feeCharged: 255_071_763n },
+            resultMetaXdr: sdk17.xdr.TransactionMeta.fromXDR("AAAAAAAAAAA=", "base64"),
+          }),
+        },
+      });
+      try {
+        const func = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
+        const auth = buildAuthEntryB64({
+          authAddress: TEST_WALLET,
+          targetContract: TEST_WALLET,
+          fnName: "add_context_rule",
+          expirationLedger: 1500,
+          nonce: "1001",
+        });
+        const res = await fetch(`${srv.url}/api/testnet/relayer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ func, auth: [auth] }),
+        });
+        expect(res.status).toBe(200);
+        expect(releaseCount).toBe(1);
+        expect(limiter.getStats().inFlight).toBe(0);
+        expect(limiter.getStats().globalReservedStroops).toBe(0n);
+        expect(limiter.getStats().globalSpentStroops).toBe(255_071_763n);
+      } finally {
+        await srv.close();
+      }
+    }
+
+    // 2) FAILED: finalized FAILED transaction accounts for its actual charged fee (19,938)
+    {
+      const limiter = new LayeredRateLimiter();
+      let releaseCount = 0;
+      const origRelease = limiter.release.bind(limiter);
+      limiter.release = (actual = 0n, reserved = 0n) => {
+        releaseCount += 1;
+        origRelease(actual, reserved);
+      };
+
+      const srv = await createBackendServer({ ...makeTestConfig(), facilitatorSecretKey: sponsorKp.secret() }, {
+        port: 0,
+        rateLimiter: limiter,
+        rpcServer: {
+          getLatestLedger: async () => ({ sequence: 1200 }),
+          getAccount: async () => new sdk17.Account(sponsorKp.publicKey(), "100"),
+          prepareTransaction: async () => prepared,
+          sendTransaction: async () => ({ status: "PENDING", hash: "hash-failed-1" }),
+          getTransaction: async () => ({
+            status: "FAILED",
+            envelopeXdr: prepared.toEnvelope(),
+            resultXdr: { feeCharged: 19_938n },
+            resultMetaXdr: sdk17.xdr.TransactionMeta.fromXDR("AAAAAAAAAAA=", "base64"),
+          }),
+        },
+      });
+      try {
+        const func = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
+        const auth = buildAuthEntryB64({
+          authAddress: TEST_WALLET,
+          targetContract: TEST_WALLET,
+          fnName: "add_context_rule",
+          expirationLedger: 1500,
+          nonce: "1002",
+        });
+        const res = await fetch(`${srv.url}/api/testnet/relayer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ func, auth: [auth] }),
+        });
+        expect(res.status).toBe(502);
+        expect(releaseCount).toBe(1);
+        expect(limiter.getStats().inFlight).toBe(0);
+        expect(limiter.getStats().globalReservedStroops).toBe(0n);
+        expect(limiter.getStats().globalSpentStroops).toBe(19_938n);
+      } finally {
+        await srv.close();
+      }
+    }
+
+    // 3) Ambiguous finality (getTransaction throws): conservatively accounts for prepared fee (760,501,830)
+    {
+      const limiter = new LayeredRateLimiter();
+      let releaseCount = 0;
+      const origRelease = limiter.release.bind(limiter);
+      limiter.release = (actual = 0n, reserved = 0n) => {
+        releaseCount += 1;
+        origRelease(actual, reserved);
+      };
+
+      const srv = await createBackendServer({ ...makeTestConfig(), facilitatorSecretKey: sponsorKp.secret() }, {
+        port: 0,
+        rateLimiter: limiter,
+        rpcServer: {
+          getLatestLedger: async () => ({ sequence: 1200 }),
+          getAccount: async () => new sdk17.Account(sponsorKp.publicKey(), "100"),
+          prepareTransaction: async () => prepared,
+          sendTransaction: async () => ({ status: "PENDING", hash: "hash-ambiguous-1" }),
+          getTransaction: async () => {
+            throw new Error("RPC_POLL_TIMEOUT");
+          },
+        },
+      });
+      try {
+        const func = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
+        const auth = buildAuthEntryB64({
+          authAddress: TEST_WALLET,
+          targetContract: TEST_WALLET,
+          fnName: "add_context_rule",
+          expirationLedger: 1500,
+          nonce: "1003",
+        });
+        const res = await fetch(`${srv.url}/api/testnet/relayer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ func, auth: [auth] }),
+        });
+        expect(res.status).toBe(502);
+        expect(releaseCount).toBe(1);
+        expect(limiter.getStats().inFlight).toBe(0);
+        expect(limiter.getStats().globalReservedStroops).toBe(0n);
+        expect(limiter.getStats().globalSpentStroops).toBe(760_501_830n);
+      } finally {
+        await srv.close();
+      }
     }
   });
 });
