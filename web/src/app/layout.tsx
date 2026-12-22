@@ -1,16 +1,14 @@
 import type { Metadata } from "next";
-import {
-  Big_Shoulders,
-  IBM_Plex_Sans,
-  IBM_Plex_Mono,
-} from "next/font/google";
+import localFont from "next/font/local";
+import { IBM_Plex_Sans, IBM_Plex_Mono } from "next/font/google";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import "./globals.css";
 
-const bigShoulders = Big_Shoulders({
-  subsets: ["latin"],
-  weight: ["700", "800"],
+const bigShoulders = localFont({
+  src: "./fonts/big-shoulders-variable.woff2",
+  weight: "700 800",
   variable: "--font-display",
+  display: "swap",
 });
 
 const ibmPlexSans = IBM_Plex_Sans({
