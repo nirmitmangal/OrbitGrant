@@ -185,6 +185,95 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     }
   });
 
+  it("Preflight reports fees without signing or submitting, and blocks quotes above the policy ceiling", async () => {
+    const config = makeTestConfig();
+    const sponsorKp = sdk17.Keypair.random();
+    let prepareCount = 0;
+    let signCount = 0;
+    let submitCount = 0;
+    const preparedFees = [899_999_999, 900_000_001];
+    const prepared = {
+      get fee() { return String(preparedFees[prepareCount - 1]); },
+      toXDR: () => "",
+      toEnvelope: () => ({}),
+      sign: () => { signCount += 1; },
+    };
+    const limiter = new LayeredRateLimiter();
+    const srv = await createBackendServer(
+      { ...config, facilitatorSecretKey: sponsorKp.secret() },
+      {
+        port: 0,
+        rateLimiter: limiter,
+        rpcServer: {
+          getLatestLedger: async () => ({ sequence: 1200 }),
+          getAccount: async () => new sdk17.Account(sponsorKp.publicKey(), "100"),
+          prepareTransaction: async () => { prepareCount += 1; return prepared; },
+          sendTransaction: async () => {
+            submitCount += 1;
+            return { status: "PENDING", hash: "must-not-submit" };
+          },
+          getTransaction: async () => ({ status: "NOT_FOUND" }),
+        },
+      }
+    );
+
+    try {
+      const func = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
+      const firstAuth = buildAuthEntryB64({
+        authAddress: TEST_WALLET,
+        targetContract: TEST_WALLET,
+        fnName: "add_context_rule",
+        expirationLedger: 1500,
+        nonce: "2001",
+      });
+      const secondAuth = buildAuthEntryB64({
+        authAddress: TEST_WALLET,
+        targetContract: TEST_WALLET,
+        fnName: "add_context_rule",
+        expirationLedger: 1500,
+        nonce: "2002",
+      });
+
+      const first = await fetch(`${srv.url}/api/testnet/relayer/preflight`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ func, auth: [firstAuth] }),
+      });
+      const firstBody = await first.json() as {
+        success: boolean; preflight: boolean; submitted: boolean;
+        canSubmit: boolean; feeStroops: number;
+      };
+      expect(first.status).toBe(200);
+      expect(firstBody).toMatchObject({
+        success: true, preflight: true, submitted: false,
+        canSubmit: true, feeStroops: 899_999_999,
+      });
+
+      const second = await fetch(`${srv.url}/api/testnet/relayer/preflight`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ func, auth: [secondAuth] }),
+      });
+      const secondBody = await second.json() as {
+        success: boolean; preflight: boolean; submitted: boolean;
+        canSubmit: boolean; feeStroops: number;
+      };
+      expect(second.status).toBe(200);
+      expect(secondBody).toMatchObject({
+        success: true, preflight: true, submitted: false,
+        canSubmit: false, feeStroops: 900_000_001,
+      });
+
+      expect(prepareCount).toBe(2);
+      expect(signCount).toBe(0);
+      expect(submitCount).toBe(0);
+      expect(limiter.getStats().inFlight).toBe(0);
+      expect(limiter.getStats().globalReservedStroops).toBe(0n);
+      expect(limiter.getStats().globalSpentStroops).toBe(0n);
+    } finally {
+      await srv.close();
+    }
+  });
   it("1. Rejects unauthorized / raw XDR relayer request (missing auth or raw xdr mode)", async () => {
     const config = makeTestConfig();
     const handle = await createBackendServer(config, { port: 0 });

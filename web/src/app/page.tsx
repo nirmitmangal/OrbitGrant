@@ -41,6 +41,27 @@ import type {
   ResearchReport,
 } from "@/types/orbitgrant";
 
+interface PendingAgentAuthorization {
+  func: string;
+  auth: string[];
+}
+
+interface RelayerPreflightResponse {
+  success: true;
+  preflight: true;
+  submitted: false;
+  canSubmit: boolean;
+  feeStroops: number;
+  feeCeilingStroops: number;
+}
+
+function formatXlmFromStroops(stroops: number): string {
+  return `${(stroops / 10_000_000).toFixed(4)} XLM`;
+}
+
+function agentKpAddressPrefix(publicKey: string | null): string {
+  return publicKey ? `${publicKey.slice(0, 6)}...` : "agent";
+}
 export default function OrbitGrantPage() {
   const kitRef = useRef<SmartAccountKit | null>(null);
   // Ephemeral in-memory agent keypair ONLY — never stored in localStorage/sessionStorage/backend
@@ -62,6 +83,10 @@ export default function OrbitGrantPage() {
   const [spendingLimitStroops, setSpendingLimitStroops] = useState<bigint>(0n);
   const [spentStroops, setSpentStroops] = useState<bigint>(0n);
   const [validUntilLedger, setValidUntilLedger] = useState<number | null>(null);
+  const [pendingAgentAuthorization, setPendingAgentAuthorization] = useState<PendingAgentAuthorization | null>(null);
+  const [preflightFeeStroops, setPreflightFeeStroops] = useState<number | null>(null);
+  const [preflightCeilingStroops, setPreflightCeilingStroops] = useState<number | null>(null);
+  const [preflightState, setPreflightState] = useState<"passed" | "blocked" | null>(null);
 
   const [allowanceInput, setAllowanceInput] = useState("0.03");
   const [expiryLedgersInput, setExpiryLedgersInput] = useState("500");
@@ -162,6 +187,30 @@ export default function OrbitGrantPage() {
       .catch(() => setBackendHealthy(false));
   }, []);
 
+  async function runAgentAuthorizationPreflight(
+    payload: PendingAgentAuthorization
+  ): Promise<RelayerPreflightResponse> {
+    const response = await fetch(
+      `${WEB_TESTNET_CONFIG.backendUrl}/api/testnet/relayer/preflight`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    const body = await response.json() as Partial<RelayerPreflightResponse> & {
+      error?: string;
+      errorCode?: string;
+    };
+    if (
+      !response.ok || body.success !== true || body.preflight !== true ||
+      body.submitted !== false || typeof body.canSubmit !== "boolean" ||
+      typeof body.feeStroops !== "number" || typeof body.feeCeilingStroops !== "number"
+    ) {
+      throw new Error(body.error ?? body.errorCode ?? "Fee preflight failed.");
+    }
+    return body as RelayerPreflightResponse;
+  }
   async function handleCreatePasskeyWallet() {
     setStatusError(null);
     if (!webAuthnSupported) {
@@ -253,6 +302,10 @@ export default function OrbitGrantPage() {
   }
 
   function handleGenerateAgentKey() {
+    setPendingAgentAuthorization(null);
+    setPreflightFeeStroops(null);
+    setPreflightCeilingStroops(null);
+    setPreflightState(null);
     const kp = Keypair.random();
     agentKeypairRef.current = kp;
     setAgentPublicKey(kp.publicKey());
@@ -267,23 +320,21 @@ export default function OrbitGrantPage() {
       return;
     }
     setStatusError(null);
-    setBusyAction("Authorizing agent grant & SpendingLimitPolicy via passkey...");
+    setPendingAgentAuthorization(null);
+    setPreflightFeeStroops(null);
+    setPreflightCeilingStroops(null);
+    setPreflightState(null);
+    setBusyAction("Signing the grant and checking its fee (nothing will be submitted yet)...");
     try {
       const limitStroops = usdcStringToStroops(allowanceInput);
       const expiryOffset = Math.max(20, Math.min(17280, Number(expiryLedgersInput) || 500));
       const rpcServer = new rpc.Server(WEB_TESTNET_CONFIG.rpcUrl);
       const latest = await rpcServer.getLatestLedger();
       const validUntil = latest.sequence + expiryOffset;
-
-      const agentSigner = Ed25519Signer.fromSecret(
-        agentKp.secret(),
-        WEB_TESTNET_CONFIG.ed25519VerifierAddress
-      );
+      const agentSigner = Ed25519Signer.fromSecret(agentKp.secret(), WEB_TESTNET_CONFIG.ed25519VerifierAddress);
       const spendingParams = kit.convertPolicyParams(
-        "spending_limit",
-        createSpendingLimitParams(limitStroops, LEDGERS_PER_HOUR)
+        "spending_limit", createSpendingLimitParams(limitStroops, LEDGERS_PER_HOUR)
       );
-
       const addTx = await kit.rules.add(
         createCallContractContext(WEB_TESTNET_CONFIG.usdcContractId),
         "Agent USDC Cap",
@@ -291,20 +342,31 @@ export default function OrbitGrantPage() {
         new Map([[WEB_TESTNET_CONFIG.spendingLimitPolicyAddress, spendingParams]]),
         validUntil
       );
-      const submitRes = await kit.signAndSubmitAdmin(addTx);
-      if (!submitRes.success) {
-        throw new Error(submitRes.error.message);
-      }
 
-      await refreshOnChainState();
-      appendLog({
-        dataSource: "LIVE",
-        category: "AGENT AUTHORIZED",
-        summary: `Registered agent ${agentKp.publicKey().slice(0, 6)}... with ${allowanceInput} USDC cap`,
-        txHash: submitRes.hash,
-        amountUsdc: allowanceInput,
-        network: WEB_TESTNET_CONFIG.network,
-      });
+      // SmartAccountKit signAdmin() signs auth entries with the passkey but does not submit.
+      const signedTx = await kit.signAdmin(addTx);
+      const operation = signedTx.built?.operations?.[0];
+      if (!operation || operation.type !== "invokeHostFunction") {
+        throw new Error("Signed grant did not contain an invokeHostFunction operation.");
+      }
+      const payload: PendingAgentAuthorization = {
+        func: operation.func.toXdr("base64"),
+        auth: (operation.auth ?? []).map((entry) => entry.toXdr("base64")),
+      };
+      if (payload.auth.length === 0) throw new Error("Signed grant has no authorization entries.");
+
+      const preflight = await runAgentAuthorizationPreflight(payload);
+      setPreflightFeeStroops(preflight.feeStroops);
+      setPreflightCeilingStroops(preflight.feeCeilingStroops);
+      if (!preflight.canSubmit) {
+        setPreflightState("blocked");
+        throw new Error(
+          `Preflight blocked: estimated fee ${formatXlmFromStroops(preflight.feeStroops)} exceeds the policy ceiling ${formatXlmFromStroops(preflight.feeCeilingStroops)}. Nothing was submitted.`
+        );
+      }
+      setPendingAgentAuthorization(payload);
+      setPreflightState("passed");
+      setStatusError(null);
     } catch (err) {
       setStatusError((err as Error).message);
     } finally {
@@ -312,7 +374,65 @@ export default function OrbitGrantPage() {
     }
   }
 
+  async function handleConfirmAgentGrant() {
+    const kit = kitRef.current;
+    const pending = pendingAgentAuthorization;
+    if (!kit?.relayer || !pending) {
+      setStatusError("No preflight-approved grant is waiting for confirmation.");
+      return;
+    }
+    setStatusError(null);
+    setBusyAction("Rechecking the fee and submitting the approved grant...");
+    let blockedByFreshPreflight = false;
+    try {
+      // The quote can change after the first simulation. Recheck immediately before send.
+      const latestPreflight = await runAgentAuthorizationPreflight(pending);
+      setPreflightFeeStroops(latestPreflight.feeStroops);
+      setPreflightCeilingStroops(latestPreflight.feeCeilingStroops);
+      if (!latestPreflight.canSubmit) {
+        blockedByFreshPreflight = true;
+        setPreflightState("blocked");
+        setPendingAgentAuthorization(null);
+        throw new Error(
+          `Submission stopped: refreshed estimate ${formatXlmFromStroops(latestPreflight.feeStroops)} exceeds ceiling ${formatXlmFromStroops(latestPreflight.feeCeilingStroops)}. Nothing was submitted.`
+        );
+      }
+
+      // Actual submit route repeats validation, fresh simulation and the 900M policy check.
+      const result = await kit.relayer.send(pending.func, pending.auth);
+      if (!result.success || !result.hash) {
+        throw new Error(result.error ?? result.errorCode ?? "Relayer submission failed.");
+      }
+
+      setPendingAgentAuthorization(null);
+      setPreflightState(null);
+      await refreshOnChainState();
+      appendLog({
+        dataSource: "LIVE",
+        category: "AGENT AUTHORIZED",
+        summary: `Registered agent ${agentKpAddressPrefix(agentPublicKey)} with ${allowanceInput} USDC cap`,
+        txHash: result.hash,
+        amountUsdc: allowanceInput,
+        network: WEB_TESTNET_CONFIG.network,
+      });
+    } catch (err) {
+      setPendingAgentAuthorization(null);
+      if (!blockedByFreshPreflight) setPreflightState(null);
+      setStatusError((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function handleCancelAgentPreflight() {
+    setPendingAgentAuthorization(null);
+    setPreflightFeeStroops(null);
+    setPreflightCeilingStroops(null);
+    setPreflightState(null);
+  }
   async function handleRevokeAgentGrant() {
+    setPendingAgentAuthorization(null);
+    setPreflightState(null);
     const kit = kitRef.current;
     if (!kit || agentRuleId === null) return;
     setStatusError(null);
@@ -523,10 +643,23 @@ export default function OrbitGrantPage() {
           allowanceInput={allowanceInput}
           expiryLedgersInput={expiryLedgersInput}
           busy={busyAction !== null}
-          onAllowanceChange={setAllowanceInput}
-          onExpiryChange={setExpiryLedgersInput}
+          onAllowanceChange={(value) => {
+            setAllowanceInput(value);
+            setPendingAgentAuthorization(null);
+            setPreflightState(null);
+          }}
+          onExpiryChange={(value) => {
+            setExpiryLedgersInput(value);
+            setPendingAgentAuthorization(null);
+            setPreflightState(null);
+          }}
           onGenerateAgentKey={handleGenerateAgentKey}
           onAuthorizeAgent={handleRegisterAgentGrant}
+          onConfirmAgent={handleConfirmAgentGrant}
+          onCancelPreflight={handleCancelAgentPreflight}
+          preflightState={preflightState}
+          preflightFeeStroops={preflightFeeStroops}
+          preflightCeilingStroops={preflightCeilingStroops}
           onRevokeAgent={handleRevokeAgentGrant}
         />
 

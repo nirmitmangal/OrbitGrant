@@ -21,6 +21,11 @@ interface DelegatedAuthoritySectionProps {
   onExpiryChange: (v: string) => void;
   onGenerateAgentKey: () => void;
   onAuthorizeAgent: () => void;
+  onConfirmAgent: () => void;
+  onCancelPreflight: () => void;
+  preflightState: "passed" | "blocked" | null;
+  preflightFeeStroops: number | null;
+  preflightCeilingStroops: number | null;
   onRevokeAgent: () => void;
 }
 
@@ -39,6 +44,11 @@ export function DelegatedAuthoritySection({
   onExpiryChange,
   onGenerateAgentKey,
   onAuthorizeAgent,
+  onConfirmAgent,
+  onCancelPreflight,
+  preflightState,
+  preflightFeeStroops,
+  preflightCeilingStroops,
   onRevokeAgent,
 }: DelegatedAuthoritySectionProps) {
   const [copiedKey, setCopiedKey] = useState(false);
@@ -311,12 +321,73 @@ export function DelegatedAuthoritySection({
                 <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>
                   04 — Confirmation (requires Owner Passkey)
                 </div>
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                {preflightState && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    style={{
+                      marginTop: 14,
+                      padding: "13px 14px",
+                      border: preflightState === "passed"
+                        ? "1px solid rgba(8,127,112,0.45)"
+                        : "1px solid var(--error-rust)",
+                      background: preflightState === "passed"
+                        ? "rgba(8,127,112,0.08)"
+                        : "var(--error-soft)",
+                      color: "var(--ink)",
+                      display: "grid",
+                      gap: 8,
+                      fontSize: 13,
+                    }}
+                  >
+                    <strong>
+                      {preflightState === "passed"
+                        ? "Preflight passed â€” no transaction submitted"
+                        : "Preflight blocked â€” no transaction submitted"}
+                    </strong>
+                    {preflightFeeStroops !== null && preflightCeilingStroops !== null && (
+                      <span className="mono">
+                        Prepared fee: {(preflightFeeStroops / 10_000_000).toFixed(4)} XLM
+                        {" / "}
+                        Policy ceiling: {(preflightCeilingStroops / 10_000_000).toFixed(4)} XLM
+                      </span>
+                    )}
+                    {preflightState === "passed" ? (
+                      <>
+                        <span>
+                          Fee is checked again before sending. Confirm only if you want to create this on-chain grant.
+                        </span>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn-editorial btn-editorial-signal"
+                            disabled={busy}
+                            onClick={onConfirmAgent}
+                          >
+                            Confirm &amp; Submit Grant
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-editorial btn-editorial-secondary"
+                            disabled={busy}
+                            onClick={onCancelPreflight}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <span>
+                        The fee quote is above the configured sponsor limit. Do not raise the limit just to bypass this check.
+                      </span>
+                    )}
+                  </div>
+                )}                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                   <button
                     type="button"
                     className="btn-editorial btn-editorial-signal"
                     style={{ flex: "1 1 200px" }}
-                    disabled={busy || !walletAddress || !agentPublicKey}
+                    disabled={busy || !walletAddress || !agentPublicKey || preflightState === "passed"}
                     onClick={onAuthorizeAgent}
                   >
                     Authorize Agent Grant

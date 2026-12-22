@@ -354,6 +354,203 @@ export async function createBackendServer(
     }
   });
 
+  // Read-only preflight for signed Smart Account Kit admin operations.
+  // This validates and prepares the exact signed {func, auth} payload, but
+  // never signs, sends, or reserves sponsor spend.
+  app.post("/api/testnet/relayer/preflight", async (req, res) => {
+    const reqId = crypto.randomUUID();
+    const start = Date.now();
+    const clientId = req.ip || "local";
+
+    if (req.body && typeof req.body === "object" && "xdr" in req.body) {
+      res.status(403).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Raw XDR fee-bump mode is disabled",
+        errorCode: "UNAPPROVED_MODE",
+      });
+      return;
+    }
+
+    const parsed = relayerFuncAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Invalid relayer payload",
+        errorCode: "INVALID_PARAMS",
+      });
+      return;
+    }
+
+    try {
+      parseRelayerXdr(parsed.data.func, parsed.data.auth);
+    } catch (err) {
+      const diag = err instanceof RelayerValidationError ? err.diagnostics : undefined;
+      logStructured({
+        requestId: reqId,
+        operation: "relayer_preflight_xdr_parse",
+        network: config.network,
+        durationMs: Date.now() - start,
+        status: "rejected",
+        failureCategory: "local_validation",
+        detail: diag
+          ? `decoder=${diag.decoderSdk} field=${diag.field} len=${diag.inputLength} err=${diag.errorCategory}`
+          : "INVALID_XDR",
+      });
+      res.status(400).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Malformed Soroban XDR in relayer payload",
+        errorCode: "INVALID_XDR",
+        diagnostics: diag,
+      });
+      return;
+    }
+
+    const rpcServer: RelayerRpcClient =
+      options.rpcServer ??
+      (new sdk17.rpc.Server(config.rpcUrl) as unknown as RelayerRpcClient);
+
+    let validated;
+    try {
+      const latest = await rpcServer.getLatestLedger();
+      validated = validateRelayerOperation(
+        parsed.data.func,
+        parsed.data.auth,
+        config,
+        latest.sequence
+      );
+    } catch (err) {
+      if (err instanceof RelayerValidationError) {
+        res.status(err.statusCode).json({
+          success: false,
+          preflight: true,
+          submitted: false,
+          error: err.message,
+          errorCode: err.code,
+        });
+        return;
+      }
+      res.status(502).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Failed to reach Stellar Testnet RPC",
+        errorCode: "RPC_UNAVAILABLE",
+      });
+      return;
+    }
+
+    if (validated.functionName !== "add_context_rule") {
+      res.status(403).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Preflight is currently enabled only for add_context_rule",
+        errorCode: "PREFLIGHT_UNSUPPORTED_OPERATION",
+      });
+      return;
+    }
+
+    const acq = rateLimiter.checkAndAcquire({
+      clientId,
+      walletId: validated.walletAddress,
+      operation: "relayer_preflight",
+    });
+    if (!acq.allowed) {
+      res.status(429).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: `Preflight rate limit exceeded: ${acq.reason}`,
+        errorCode: "RATE_LIMITED",
+      });
+      return;
+    }
+
+    try {
+      const sponsorKp = sdk17.Keypair.fromSecret(config.facilitatorSecretKey);
+      const account = await rpcServer.getAccount(sponsorKp.publicKey());
+      const hostFunction = sdk17.xdr.HostFunction.fromXDR(parsed.data.func, "base64");
+      const auth = parsed.data.auth.map((entryB64) =>
+        sdk17.xdr.SorobanAuthorizationEntry.fromXDR(entryB64, "base64")
+      );
+
+      const built = new sdk17.TransactionBuilder(account as never, {
+        fee: sdk17.BASE_FEE,
+        networkPassphrase: config.networkPassphrase,
+      })
+        .addOperation(sdk17.Operation.invokeHostFunction({ func: hostFunction, auth }))
+        .setTimeout(60)
+        .build();
+
+      // prepareTransaction simulates and estimates resources. No sign/send here.
+      const prepared = (await rpcServer.prepareTransaction(built)) as {
+        fee: string | number;
+        toXDR?: () => string;
+        toEnvelope?: () => unknown;
+      };
+      const feeStroops = Number(prepared.fee);
+      if (!Number.isSafeInteger(feeStroops) || feeStroops < 0) {
+        throw new Error("INVALID_PREPARED_FEE");
+      }
+
+      const feeCeilingStroops = config.operationFeeCeilings[validated.feeCategory];
+      const feeDiagnostics = extractPreparedFeeDiagnostics(prepared, feeCeilingStroops);
+      const canSubmit = feeStroops <= feeCeilingStroops;
+
+      logStructured({
+        requestId: reqId,
+        operation: "add_context_rule_preflight",
+        operationCategory: validated.feeCategory,
+        simulatedFeeStroops: feeStroops,
+        feeCeilingStroops,
+        feeDiagnostics,
+        network: config.network,
+        wallet: validated.walletAddress,
+        durationMs: Date.now() - start,
+        status: canSubmit ? "ok" : "rejected",
+        failureCategory: canSubmit ? "success" : "local_validation",
+        detail: canSubmit ? "simulation_only" : "fee_ceiling_exceeded",
+      });
+
+      res.status(200).json({
+        success: true,
+        preflight: true,
+        submitted: false,
+        canSubmit,
+        feeStroops,
+        feeCeilingStroops,
+        feeDiagnostics,
+      });
+    } catch {
+      logStructured({
+        requestId: reqId,
+        operation: "add_context_rule_preflight",
+        operationCategory: validated.feeCategory,
+        network: config.network,
+        wallet: validated.walletAddress,
+        durationMs: Date.now() - start,
+        status: "error",
+        failureCategory: "rpc",
+        detail: "preflight_simulation_failed",
+      });
+      res.status(502).json({
+        success: false,
+        preflight: true,
+        submitted: false,
+        error: "Relayer preflight simulation failed",
+        errorCode: "PREFLIGHT_FAILED",
+      });
+    } finally {
+      // Preflight never reserves sponsor spend.
+      rateLimiter.release();
+    }
+  });
   // Hardened Testnet-only SmartAccountKit relayer endpoint
   app.post("/api/testnet/relayer", async (req, res) => {
     const reqId = crypto.randomUUID();
