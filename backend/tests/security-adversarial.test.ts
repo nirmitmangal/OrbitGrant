@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { loadBackendConfig, TESTNET_DEFAULTS, type BackendConfig } from "../src/config.js";
 import {
   validateRelayerOperation,
+  assertFeeWithinPolicy,
   RelayerValidationError,
   RelayerIdempotencyStore,
   computeOperationDigest,
@@ -369,7 +370,7 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
       estimatedFeeStroops: 4_000_000n,
     });
     expect(op1.allowed).toBe(true);
-    limiter.release(4_000_000n);
+    if (op1.allowed) limiter.release(4_000_000n, op1.reservedStroops);
 
     const op2 = limiter.checkAndAcquire({
       clientId: "client-2",
@@ -378,7 +379,7 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
       estimatedFeeStroops: 4_000_000n,
     });
     expect(op2.allowed).toBe(true);
-    limiter.release(4_000_000n);
+    if (op2.allowed) limiter.release(4_000_000n, op2.reservedStroops);
 
     const op3 = limiter.checkAndAcquire({
       clientId: "client-3",
@@ -659,9 +660,22 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
       TESTNET_DEFAULTS.hardMaxTransactionFeeCapStroops
     );
     expect(cfg.operationFeeCeilings.X402_PAYMENT).toBe(5_000_000);
-    expect(cfg.operationFeeCeilings.CREATE_WALLET).toBe(100_000_000);
+    expect(cfg.operationFeeCeilings.CREATE_WALLET).toBe(250_000_000);
     expect(cfg.operationFeeCeilings.OWNER_ADMIN_OPERATION).toBe(15_000_000);
     expect(cfg.operationFeeCeilings.ADD_CONTEXT_RULE).toBe(320_000_000);
+
+    // 171,835,104 stroops accepted by CREATE_WALLET (250M), >250M rejected
+    expect(assertFeeWithinPolicy(171_835_104, "CREATE_WALLET", cfg)).toBe(250_000_000);
+    expect(() => assertFeeWithinPolicy(250_000_001, "CREATE_WALLET", cfg)).toThrow(
+      /exceeds CREATE_WALLET ceiling/
+    );
+    // Cannot bypass OWNER_ADMIN_OPERATION (15M) or X402_PAYMENT (5M)
+    expect(() => assertFeeWithinPolicy(171_835_104, "OWNER_ADMIN_OPERATION", cfg)).toThrow(
+      /exceeds OWNER_ADMIN_OPERATION ceiling/
+    );
+    expect(() => assertFeeWithinPolicy(5_000_001, "X402_PAYMENT", cfg)).toThrow(
+      /exceeds X402_PAYMENT ceiling/
+    );
 
     const addFunc = buildInvokeFuncB64(TEST_WALLET, "add_context_rule");
     const addAuth = buildAuthEntryB64({
@@ -684,5 +698,51 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     expect(validateRelayerOperation(rmFunc, [rmAuth], cfg, 1200).feeCategory).toBe(
       "OWNER_ADMIN_OPERATION"
     );
+  });
+
+  it("Sponsor-budget reservations prevent concurrent overspend and record actual charged fees", () => {
+    const limiter = new LayeredRateLimiter({
+      maxConcurrent: 10,
+      maxPerClient: 20,
+      maxPerOperation: { create_wallet: 20 },
+      maxGlobalSponsorStroops: 2_000_000_000n, // 200 XLM
+    });
+
+    // Reserve 8 x 250M = 2B (exact 200 XLM budget) concurrently
+    const reservations: bigint[] = [];
+    for (let i = 0; i < 8; i++) {
+      const acq = limiter.checkAndAcquire({
+        clientId: `client-${i}`,
+        operation: "create_wallet",
+        estimatedFeeStroops: 250_000_000n,
+      });
+      expect(acq.allowed).toBe(true);
+      if (acq.allowed) reservations.push(acq.reservedStroops);
+    }
+    expect(limiter.getStats().globalReservedStroops).toBe(2_000_000_000n);
+    expect(limiter.getStats().globalSpentStroops).toBe(0n);
+
+    // 9th concurrent reservation exceeds 2B budget
+    const overflow = limiter.checkAndAcquire({
+      clientId: "client-overflow",
+      operation: "create_wallet",
+      estimatedFeeStroops: 250_000_000n,
+    });
+    expect(overflow.allowed).toBe(false);
+    if (!overflow.allowed) {
+      expect(overflow.reason).toBe("global_sponsor_budget_exhausted");
+    }
+
+    // Release 1st with actual fee 171,835,104 and 2nd as failed (0n)
+    limiter.release(171_835_104n, reservations[0]);
+    limiter.release(0n, reservations[1]);
+    for (let i = 2; i < reservations.length; i++) {
+      limiter.release(0n, reservations[i]);
+    }
+
+    const stats = limiter.getStats();
+    expect(stats.inFlight).toBe(0);
+    expect(stats.globalReservedStroops).toBe(0n);
+    expect(stats.globalSpentStroops).toBe(171_835_104n);
   });
 });

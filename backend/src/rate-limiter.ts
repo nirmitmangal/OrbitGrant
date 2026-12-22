@@ -31,6 +31,7 @@ export class LayeredRateLimiter {
   private readonly buckets = new Map<string, number[]>();
   private inFlight = 0;
   private globalSpentStroops = 0n;
+  private globalReservedStroops = 0n;
 
   constructor(config: Partial<RateLimitConfig> = {}) {
     this.cfg = {
@@ -62,8 +63,12 @@ export class LayeredRateLimiter {
     operation: string;
     estimatedFeeStroops?: bigint;
     now?: number;
-  }): { allowed: true } | { allowed: false; reason: string } {
+  }): { allowed: true; reservedStroops: bigint } | { allowed: false; reason: string } {
     const now = params.now ?? Date.now();
+    const reserveAmount =
+      params.estimatedFeeStroops && params.estimatedFeeStroops > 0n
+        ? params.estimatedFeeStroops
+        : 0n;
 
     if (!params.clientId || params.clientId.trim().length === 0) {
       return { allowed: false, reason: "missing_client_identity" };
@@ -74,8 +79,8 @@ export class LayeredRateLimiter {
     }
 
     if (
-      params.estimatedFeeStroops !== undefined &&
-      this.globalSpentStroops + params.estimatedFeeStroops >
+      reserveAmount > 0n &&
+      this.globalSpentStroops + this.globalReservedStroops + reserveAmount >
         this.cfg.maxGlobalSponsorStroops
     ) {
       return { allowed: false, reason: "global_sponsor_budget_exhausted" };
@@ -105,11 +110,18 @@ export class LayeredRateLimiter {
     }
     this.recordKey(opKey, now);
     this.inFlight += 1;
-    return { allowed: true };
+    this.globalReservedStroops += reserveAmount;
+    return { allowed: true, reservedStroops: reserveAmount };
   }
 
-  release(actualFeeStroops = 0n): void {
+  release(actualFeeStroops = 0n, reservedStroops = 0n): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
+    if (reservedStroops > 0n) {
+      this.globalReservedStroops =
+        this.globalReservedStroops >= reservedStroops
+          ? this.globalReservedStroops - reservedStroops
+          : 0n;
+    }
     if (actualFeeStroops > 0n) {
       this.globalSpentStroops += actualFeeStroops;
     }
@@ -119,6 +131,7 @@ export class LayeredRateLimiter {
     return {
       inFlight: this.inFlight,
       globalSpentStroops: this.globalSpentStroops,
+      globalReservedStroops: this.globalReservedStroops,
       maxGlobalSponsorStroops: this.cfg.maxGlobalSponsorStroops,
     };
   }

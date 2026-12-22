@@ -28,6 +28,7 @@ import { LayeredRateLimiter } from "./rate-limiter.js";
 import {
   RelayerIdempotencyStore,
   RelayerValidationError,
+  assertFeeWithinPolicy,
   validateRelayerOperation,
 } from "./relayer-security.js";
 import { pollTransactionWithVerification } from "./resilience.js";
@@ -281,16 +282,18 @@ export async function createBackendServer(
     const reqId = crypto.randomUUID();
     const start = Date.now();
     const clientId = req.ip || "local";
+    const settleReservedFee = BigInt(config.operationFeeCeilings.X402_PAYMENT);
     const acq = rateLimiter.checkAndAcquire({
       clientId,
       operation: "facilitator_settle",
-      estimatedFeeStroops: BigInt(config.maxTransactionFeeStroops),
+      estimatedFeeStroops: settleReservedFee,
     });
     if (!acq.allowed) {
       res.status(429).json({ success: false, errorReason: acq.reason });
       return;
     }
 
+    let settleChargedFee = 0n;
     try {
       const parsed = facilitatorPayloadSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -313,9 +316,14 @@ export async function createBackendServer(
         parsed.data.paymentPayload as never,
         parsed.data.paymentRequirements as never
       );
+      if (result.success) {
+        settleChargedFee = settleReservedFee;
+      }
       logStructured({
         requestId: reqId,
         operation: "facilitator_settle",
+        operationCategory: "X402_PAYMENT",
+        feeCeilingStroops: config.operationFeeCeilings.X402_PAYMENT,
         network: config.network,
         wallet: result.payer,
         txHash: result.transaction,
@@ -340,7 +348,7 @@ export async function createBackendServer(
         errorReason: "facilitator_settle_error",
       });
     } finally {
-      rateLimiter.release();
+      rateLimiter.release(settleChargedFee, acq.reservedStroops);
     }
   });
 
@@ -441,12 +449,14 @@ export async function createBackendServer(
       clientId,
       walletId: validated.walletAddress,
       operation: validated.kind,
-      estimatedFeeStroops: BigInt(config.maxTransactionFeeStroops),
+      estimatedFeeStroops: BigInt(config.operationFeeCeilings[validated.feeCategory]),
     });
     if (!acq.allowed) {
       logStructured({
         requestId: reqId,
         operation: validated.functionName,
+        operationCategory: validated.feeCategory,
+        feeCeilingStroops: config.operationFeeCeilings[validated.feeCategory],
         network: config.network,
         wallet: validated.walletAddress,
         durationMs: Date.now() - start,
@@ -467,7 +477,7 @@ export async function createBackendServer(
       validated.authNonceKey
     );
     if (idem.action === "return_confirmed") {
-      rateLimiter.release();
+      rateLimiter.release(0n, acq.reservedStroops);
       logStructured({
         requestId: reqId,
         operation: validated.functionName,
@@ -483,7 +493,7 @@ export async function createBackendServer(
       return;
     }
     if (idem.action === "reject_in_flight") {
-      rateLimiter.release();
+      rateLimiter.release(0n, acq.reservedStroops);
       res.status(409).json({
         success: false,
         error: "Identical transaction is already in flight",
@@ -492,7 +502,7 @@ export async function createBackendServer(
       return;
     }
     if (idem.action === "reject_replay") {
-      rateLimiter.release();
+      rateLimiter.release(0n, acq.reservedStroops);
       logStructured({
         requestId: reqId,
         operation: validated.functionName,
@@ -540,29 +550,32 @@ export async function createBackendServer(
       const prepared = await rpcServer.prepareTransaction(built);
       const txFee = Number(prepared.fee);
       // Enforce server-derived operation-specific fee ceiling (frontend cannot elevate category).
-      const opFeeCeiling = config.operationFeeCeilings[validated.feeCategory];
-      if (txFee > opFeeCeiling) {
+      let opFeeCeiling: number;
+      try {
+        opFeeCeiling = assertFeeWithinPolicy(txFee, validated.feeCategory, config);
+      } catch (feeErr) {
         idempotency.markFailed(
           validated.operationDigest,
           "SIMULATION_FAILED",
           validated.authNonceKey
         );
+        const msg = (feeErr as Error).message;
         logStructured({
           requestId: reqId,
           operation: validated.functionName,
           operationCategory: validated.feeCategory,
           simulatedFeeStroops: txFee,
-          feeCeilingStroops: opFeeCeiling,
+          feeCeilingStroops: config.operationFeeCeilings[validated.feeCategory],
           network: config.network,
           wallet: validated.walletAddress,
           durationMs: Date.now() - start,
           status: "rejected",
           failureCategory: "local_validation",
-          detail: `Transaction fee ${txFee} exceeds ${validated.feeCategory} ceiling ${opFeeCeiling}`,
+          detail: msg,
         });
         res.status(400).json({
           success: false,
-          error: `Transaction fee ${txFee} exceeds ${validated.feeCategory} ceiling ${opFeeCeiling}`,
+          error: msg,
           errorCode: "FEE_LIMIT_EXCEEDED",
         });
         return;
@@ -652,7 +665,7 @@ export async function createBackendServer(
         errorCode: isSimErr ? "SIMULATION_FAILED" : "ONCHAIN_FAILED",
       });
     } finally {
-      rateLimiter.release(chargedFee);
+      rateLimiter.release(chargedFee, acq.reservedStroops);
     }
   });
 

@@ -335,6 +335,22 @@ export interface IdempotencyRecord {
   createdAt: number;
 }
 
+export function assertFeeWithinPolicy(
+  txFee: number,
+  feeCategory: OperationFeeCategory,
+  config: BackendConfig
+): number {
+  const opFeeCeiling = config.operationFeeCeilings[feeCategory];
+  if (txFee > opFeeCeiling) {
+    throw new RelayerValidationError(
+      `Transaction fee ${txFee} exceeds ${feeCategory} ceiling ${opFeeCeiling}`,
+      "FEE_LIMIT_EXCEEDED",
+      400
+    );
+  }
+  return opFeeCeiling;
+}
+
 export class RelayerIdempotencyStore {
   private readonly records = new Map<string, IdempotencyRecord>();
   private readonly seenNonces = new Map<string, string>();
