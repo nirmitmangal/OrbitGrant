@@ -4,12 +4,37 @@ export interface FriendbotDeps {
   friendbotUrl?: string;
   maxAttempts?: number;
   baseDelayMs?: number;
+  requestTimeoutMs?: number;
+}
+
+/**
+ * Races an async operation against a bounded timeout (Node 22 compatible).
+ */
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`STARTUP_TIMEOUT: ${label} exceeded ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
  * Safely funds a Stellar Testnet account via Friendbot.
  * Checks Horizon account existence BEFORE retrying after any timeout/network error
  * so ambiguous timeouts never trigger duplicate funding. Never retries permanent 4xx errors.
+ * Enforces bounded per-request HTTP timeouts via AbortSignal.timeout + withTimeout.
  */
 export async function safeFundTestnetAccount(
   publicKey: string,
@@ -20,12 +45,19 @@ export async function safeFundTestnetAccount(
   const friendbotUrl = deps.friendbotUrl ?? "https://friendbot.stellar.org";
   const maxAttempts = deps.maxAttempts ?? 3;
   const baseDelayMs = deps.baseDelayMs ?? 1000;
+  const requestTimeoutMs = deps.requestTimeoutMs ?? 12_000;
 
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const acctRes = await fetchFn(`${horizonUrl}/accounts/${publicKey}`);
+      const acctRes = await withTimeout(
+        fetchFn(`${horizonUrl}/accounts/${publicKey}`, {
+          signal: AbortSignal.timeout(requestTimeoutMs),
+        }),
+        requestTimeoutMs + 500,
+        `Horizon account lookup (${publicKey.slice(0, 8)}...)`
+      );
       if (acctRes.ok) {
         return {
           status: attempt === 1 ? "already_funded" : "funded",
@@ -36,8 +68,12 @@ export async function safeFundTestnetAccount(
         throw new Error(`Horizon check failed with HTTP ${acctRes.status}`);
       }
 
-      const fbRes = await fetchFn(
-        `${friendbotUrl}?addr=${encodeURIComponent(publicKey)}`
+      const fbRes = await withTimeout(
+        fetchFn(`${friendbotUrl}?addr=${encodeURIComponent(publicKey)}`, {
+          signal: AbortSignal.timeout(requestTimeoutMs),
+        }),
+        requestTimeoutMs + 500,
+        `Friendbot funding (${publicKey.slice(0, 8)}...)`
       );
       if (fbRes.ok) {
         return { status: "funded", attempts: attempt };

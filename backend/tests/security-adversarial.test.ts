@@ -18,6 +18,7 @@ import {
   safeFundTestnetAccount,
   pollTransactionWithVerification,
 } from "../src/resilience.js";
+import { initializeBackendRuntime } from "../src/index.js";
 import { redactSecrets, truncateWalletId } from "../src/logger.js";
 
 const requireFromX402Stellar = createRequire(
@@ -744,5 +745,66 @@ describe("Stage 2 Adversarial Security & Reliability Suite", () => {
     expect(stats.inFlight).toBe(0);
     expect(stats.globalReservedStroops).toBe(0n);
     expect(stats.globalSpentStroops).toBe(171_835_104n);
+  });
+
+  it("Bounded startup aborts hung Friendbot/Horizon requests and never starts server on failure", async () => {
+    await expect(
+      safeFundTestnetAccount(RANDOM_G, {
+        fetchFn: () => new Promise<Response>(() => {}),
+        maxAttempts: 2,
+        baseDelayMs: 5,
+        requestTimeoutMs: 25,
+      })
+    ).rejects.toThrow(/STARTUP_TIMEOUT/);
+
+    const cfg = makeTestConfig();
+    cfg.facilitatorSecretKey = "";
+    cfg.payeePublicKey = "";
+    let serverStarted = false;
+
+    await expect(
+      initializeBackendRuntime(cfg, {
+        friendbotDeps: {
+          fetchFn: () => new Promise<Response>(() => {}),
+          maxAttempts: 1,
+          baseDelayMs: 5,
+          requestTimeoutMs: 25,
+        },
+        startServer: async (c) => {
+          serverStarted = true;
+          return createBackendServer(c, { port: 0 });
+        },
+      })
+    ).rejects.toThrow(/STARTUP_TIMEOUT/);
+
+    expect(serverStarted).toBe(false);
+  });
+
+  it("Startup initializes facilitator, payee, trustline, and only then starts HTTP server", async () => {
+    const cfg = makeTestConfig();
+    cfg.facilitatorSecretKey = "";
+    cfg.payeePublicKey = "";
+    const order: string[] = [];
+
+    const handle = await initializeBackendRuntime(cfg, {
+      fundAccount: async (pub) => {
+        order.push(`fund:${pub.slice(0, 4)}`);
+        return { status: "funded", attempts: 1 };
+      },
+      ensureTrustline: async (kp) => {
+        order.push(`trust:${kp.publicKey().slice(0, 4)}`);
+      },
+      startServer: async (c) => {
+        order.push("startServer");
+        return createBackendServer(c, { port: 0 });
+      },
+    });
+    openServers.push(handle);
+
+    expect(order.length).toBe(4);
+    expect(order[0]).toMatch(/^fund:/);
+    expect(order[1]).toMatch(/^fund:/);
+    expect(order[2]).toMatch(/^trust:/);
+    expect(order[3]).toBe("startServer");
   });
 });
